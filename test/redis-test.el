@@ -21,15 +21,20 @@
                   'utf-8 t))))
 
 (defmacro redis-test--with-pipe-conn (var &rest body)
-  "Run BODY with VAR bound to a `redis-conn' over a fresh pipe process.
+  "Run BODY with VAR bound to a `redis-conn' over a fresh unibyte pipe.
 The process and its buffer are cleaned up even when an assertion fails,
 so a red test cannot leak them."
   (declare (indent 1) (debug (symbolp body)))
   (let ((buf (make-symbol "buffer"))
         (proc (make-symbol "process")))
     `(let* ((,buf (generate-new-buffer " *redis-test-conn*"))
-            (,proc (make-pipe-process :name "redis-test-conn"
-                                      :buffer ,buf :noquery t))
+            (,proc (progn
+                     (with-current-buffer ,buf
+                       (set-buffer-multibyte nil))
+                     (make-pipe-process :name "redis-test-conn"
+                                        :buffer ,buf
+                                        :coding 'binary
+                                        :noquery t)))
             (,var (make-redis-conn :process ,proc)))
        (unwind-protect
            (progn ,@body)
@@ -38,21 +43,66 @@ so a red test cannot leak them."
          (when (buffer-live-p ,buf)
            (kill-buffer ,buf))))))
 
+(defun redis-test--insert (conn bytes)
+  "Append raw BYTES to CONN's process buffer."
+  (with-current-buffer (process-buffer (redis-conn-process conn))
+    (goto-char (point-max))
+    (insert bytes)))
+
 (defun redis-test--read (bytes)
   "Return what `redis--read-response' reads once the server sent BYTES."
   (redis-test--with-pipe-conn conn
-    (let ((buffer (process-buffer (redis-conn-process conn))))
-      (with-current-buffer buffer
-        (set-buffer-multibyte nil)
-        (insert bytes))
-      (process-put (redis-conn-process conn) 'redis-response-start
-                   (with-current-buffer buffer (point-min)))
-      (redis--read-response conn))))
+    (redis-test--insert conn bytes)
+    (redis--read-response conn)))
+
+(defun redis-test--scan (bytes)
+  "Scan raw BYTES in a fresh unibyte buffer and return the scan result."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert bytes)
+    (redis--scan-available (redis--make-scan-state :pos (point-min)))))
+
+(defun redis-test--command-with-reply (conn reply command &rest arguments)
+  "Run `redis-command' for COMMAND and ARGUMENTS with canned server REPLY."
+  (redis-test--insert conn reply)
+  (cl-letf (((symbol-function 'process-send-string) #'ignore))
+    (apply #'redis-command conn command arguments)))
+
+(defmacro redis-test--with-mock-network (var &rest body)
+  "Run BODY with `make-network-process' returning a pipe process.
+VAR is bound to a plist updated with :args, :buffer, and :process from
+the latest `make-network-process' call.  Any pipe or buffer left live
+when BODY exits is cleaned up."
+  (declare (indent 1) (debug (symbolp body)))
+  (let ((created (make-symbol "created"))
+        (pair (make-symbol "pair")))
+    `(let (,var ,created)
+       (unwind-protect
+           (cl-letf (((symbol-function 'make-network-process)
+                      (lambda (&rest args)
+                        (let* ((buffer (plist-get args :buffer))
+                               (process (make-pipe-process
+                                         :name "redis-test-connect"
+                                         :buffer buffer
+                                         :coding 'binary
+                                         :noquery t)))
+                          (push (cons process buffer) ,created)
+                          (setq ,var (list :args args
+                                           :buffer buffer
+                                           :process process))
+                          process))))
+             ,@body)
+         (dolist (,pair ,created)
+           (when (process-live-p (car ,pair))
+             (delete-process (car ,pair)))
+           (when (buffer-live-p (cdr ,pair))
+             (kill-buffer (cdr ,pair))))))))
 
 (ert-deftest redis-test-read-basic-response-types ()
   "Reading should decode simple, integer, bulk, null, and array values."
   (pcase-dolist (`(,bytes ,expected)
-                 '(("+OK\r\n" "OK")
+                 `(("+OK\r\n" "OK")
+                   (,(encode-coding-string "+上海\r\n" 'utf-8 t) "上海")
                    (":42\r\n" 42)
                    ("$5\r\nhello\r\n" "hello")
                    ("$0\r\n\r\n" "")
@@ -67,7 +117,8 @@ so a red test cannot leak them."
 (ert-deftest redis-test-error-response-signals-redis-error ()
   "RESP error replies, nested ones included, should not be ordinary values."
   (pcase-dolist (`(,bytes ,message)
-                 '(("-WRONGTYPE bad type\r\n" "WRONGTYPE bad type")
+                 `(("-WRONGTYPE bad type\r\n" "WRONGTYPE bad type")
+                   (,(encode-coding-string "-ERR 上海\r\n" 'utf-8 t) "ERR 上海")
                    ("*2\r\n+OK\r\n-ERR nested\r\n" "ERR nested")))
     (ert-info ((format "%S" bytes))
       (let ((err (should-error (redis-test--read bytes) :type 'redis-error)))
@@ -77,26 +128,17 @@ so a red test cannot leak them."
 (ert-deftest redis-test-read-response-consumes-error-before-signaling ()
   "Connection reads should advance past Redis error replies."
   (redis-test--with-pipe-conn conn
-    (let ((buffer (process-buffer (redis-conn-process conn))))
-      (with-current-buffer buffer
-        (set-buffer-multibyte nil)
-        (insert "-ERR bad\r\n+OK\r\n"))
-      (process-put (redis-conn-process conn) 'redis-response-start
-                   (with-current-buffer buffer (point-min)))
-      (should-error (redis--read-response conn) :type 'redis-error)
-      (should (equal (redis--read-response conn) "OK"))
-      (with-current-buffer buffer
-        (should (= (buffer-size) 0))))))
+    (redis-test--insert conn "-ERR bad\r\n+OK\r\n")
+    (should-error (redis--read-response conn) :type 'redis-error)
+    (should (equal (redis--read-response conn) "OK"))
+    (with-current-buffer (process-buffer (redis-conn-process conn))
+      (should (= (buffer-size) 0)))))
 
 (ert-deftest redis-test-scan-waits-for-incomplete-responses ()
   "Scanning should report no response until all of its bytes arrived."
   (dolist (bytes '("$5\r\nhel" "$5\r\nhello\r" "*2\r\n:1\r\n" "+OK\r"))
     (ert-info ((format "%S" bytes))
-      (with-temp-buffer
-        (set-buffer-multibyte nil)
-        (insert bytes)
-        (should-not (redis--scan-available
-                     (redis--make-scan-state :pos (point-min))))))))
+      (should-not (redis-test--scan bytes)))))
 
 (ert-deftest redis-test-malformed-numbers-signal-protocol-error ()
   "RESP integers and lengths should use strict decimal syntax."
@@ -145,23 +187,16 @@ errors and quit."
 (ert-deftest redis-test-protocol-error-invalidates-connection ()
   "A malformed server response should close the connection."
   (redis-test--with-pipe-conn conn
-    (with-current-buffer (process-buffer (redis-conn-process conn))
-      (set-buffer-multibyte nil)
-      (insert "?bad\r\n"))
-    (cl-letf (((symbol-function 'process-send-string) #'ignore))
-      (should-error (redis-command conn "PING")
-                    :type 'redis-protocol-error))
+    (should-error (redis-test--command-with-reply conn "?bad\r\n" "PING")
+                  :type 'redis-protocol-error)
     (should (redis-conn-closed conn))
     (should-not (buffer-live-p (process-buffer (redis-conn-process conn))))))
 
 (ert-deftest redis-test-server-error-keeps-connection-live ()
   "A consumed Redis error reply should not invalidate the connection."
   (redis-test--with-pipe-conn conn
-    (with-current-buffer (process-buffer (redis-conn-process conn))
-      (set-buffer-multibyte nil)
-      (insert "-ERR bad\r\n"))
-    (cl-letf (((symbol-function 'process-send-string) #'ignore))
-      (should-error (redis-command conn "PING") :type 'redis-error))
+    (should-error (redis-test--command-with-reply conn "-ERR bad\r\n" "PING")
+                  :type 'redis-error)
     (should (redis-live-p conn))
     (should-not (redis-conn-closed conn))))
 
@@ -177,12 +212,8 @@ SELECT, or one that MULTI only queues, leaves it."
     (ert-info (reply)
       (redis-test--with-pipe-conn conn
         (setf (redis-conn-database conn) 0)
-        (with-current-buffer (process-buffer (redis-conn-process conn))
-          (set-buffer-multibyte nil)
-          (insert reply))
-        (cl-letf (((symbol-function 'process-send-string) #'ignore))
-          (ignore-error redis-error
-            (redis-command conn "select" "1")))
+        (ignore-error redis-error
+          (redis-test--command-with-reply conn reply "select" "1"))
         (should (equal (redis-conn-database conn) database))))))
 
 (ert-deftest redis-test-local-encoding-error-keeps-connection-live ()
@@ -196,14 +227,9 @@ SELECT, or one that MULTI only queues, leaves it."
 (ert-deftest redis-test-fragmented-response-scans-incrementally ()
   "Fragmented input should resume from the last complete RESP token."
   (redis-test--with-pipe-conn conn
-    (let ((buffer (process-buffer (redis-conn-process conn)))
-          (chunks (list "bar\r\n"))
+    (let ((chunks (list "bar\r\n"))
           scan-states)
-      (with-current-buffer buffer
-        (set-buffer-multibyte nil)
-        (insert "*2\r\n$3\r\nfoo\r\n$3\r\n"))
-      (process-put (redis-conn-process conn) 'redis-response-start
-                   (with-current-buffer buffer (point-min)))
+      (redis-test--insert conn "*2\r\n$3\r\nfoo\r\n$3\r\n")
       (let ((original-scan (symbol-function 'redis--scan-available)))
         (cl-letf (((symbol-function 'redis--scan-available)
                    (lambda (state)
@@ -211,9 +237,7 @@ SELECT, or one that MULTI only queues, leaves it."
                      (funcall original-scan state)))
                   ((symbol-function 'accept-process-output)
                    (lambda (&rest _)
-                     (with-current-buffer buffer
-                       (goto-char (point-max))
-                       (insert (pop chunks)))
+                     (redis-test--insert conn (pop chunks))
                      t)))
           (should (equal (redis--read-response conn) '("foo" "bar")))))
       (should-not chunks)
@@ -221,7 +245,7 @@ SELECT, or one that MULTI only queues, leaves it."
       (let ((state (car scan-states)))
         (dolist (seen scan-states)
           (should (eq seen state))))
-      (with-current-buffer buffer
+      (with-current-buffer (process-buffer (redis-conn-process conn))
         (should (= (buffer-size) 0))))))
 
 (ert-deftest redis-test-incremental-line-scan-resumes-near-tail ()
@@ -278,22 +302,15 @@ otherwise abandon a reply mid-flight on every keystroke."
 
 (ert-deftest redis-test-connect-is-bounded-and-cleans-up ()
   "Connection setup should be asynchronous, bounded, and leak-free."
-  (let (created-process created-buffer nowait)
-    (cl-letf (((symbol-function 'make-network-process)
-               (lambda (&rest args)
-                 (setq nowait (plist-get args :nowait)
-                       created-buffer (plist-get args :buffer)
-                       created-process
-                       (make-pipe-process :name "redis-test-connect-timeout"
-                                          :buffer created-buffer :noquery t))))
-              ((symbol-function 'redis--wait-for-connect)
+  (redis-test--with-mock-network net
+    (cl-letf (((symbol-function 'redis--wait-for-connect)
                (lambda (_process)
                  (signal 'redis-connection-error '("connect timeout")))))
       (should-error (redis-connect '(:host "db" :port 6379))
                     :type 'redis-connection-error))
-    (should nowait)
-    (should-not (process-live-p created-process))
-    (should-not (buffer-live-p created-buffer))))
+    (should (plist-get (plist-get net :args) :nowait))
+    (should-not (process-live-p (plist-get net :process)))
+    (should-not (buffer-live-p (plist-get net :buffer)))))
 
 (ert-deftest redis-test-connect-wait-dispatches-global-process-events ()
   "Asynchronous connect waits should not restrict event dispatch to the socket."
@@ -312,66 +329,66 @@ otherwise abandon a reply mid-flight on every keystroke."
 
 (ert-deftest redis-test-connect-quit-cleans-up ()
   "Quitting during connection setup should not leak transport resources."
-  (let (created-process created-buffer quit-seen)
-    (cl-letf (((symbol-function 'make-network-process)
-               (lambda (&rest args)
-                 (setq created-buffer (plist-get args :buffer)
-                       created-process
-                       (make-pipe-process :name "redis-test-connect-quit"
-                                          :buffer created-buffer :noquery t))))
-              ((symbol-function 'redis--maybe-authenticate)
-               (lambda (&rest _args) (signal 'quit nil))))
-      (condition-case nil
-          (redis-connect '(:host "db" :port 6379))
-        (quit (setq quit-seen t))))
-    (should quit-seen)
-    (should-not (process-live-p created-process))
-    (should-not (buffer-live-p created-buffer))))
+  (redis-test--with-mock-network net
+    (let (quit-seen)
+      (cl-letf (((symbol-function 'redis--maybe-authenticate)
+                 (lambda (&rest _args) (signal 'quit nil))))
+        (condition-case nil
+            (redis-connect '(:host "db" :port 6379))
+          (quit (setq quit-seen t))))
+      (should quit-seen)
+      (should-not (process-live-p (plist-get net :process)))
+      (should-not (buffer-live-p (plist-get net :buffer))))))
 
 (ert-deftest redis-test-process-sentinel-does-not-pollute-wire-buffer ()
   "A remote close should stay transport state, not become RESP payload."
-  (let* ((buffer (generate-new-buffer " *redis-test-sentinel*"))
-         (process (make-pipe-process :name "redis-test-sentinel"
-                                     :buffer buffer :noquery t
-                                     :sentinel #'redis--process-sentinel))
-         (conn (make-redis-conn :process process)))
-    (unwind-protect
-        (progn
-          (delete-process process)
-          (accept-process-output nil 0.01)
-          (with-current-buffer buffer
-            (should (= (buffer-size) 0)))
-          (should (process-get process 'redis-error))
-          (should-error (redis--read-response conn)
-                        :type 'redis-connection-error))
-      (when (buffer-live-p buffer) (kill-buffer buffer)))))
+  (redis-test--with-pipe-conn conn
+    (let* ((process (redis-conn-process conn))
+           (buffer (process-buffer process)))
+      (set-process-sentinel process #'redis--process-sentinel)
+      (delete-process process)
+      (accept-process-output nil 0.01)
+      (with-current-buffer buffer
+        (should (= (buffer-size) 0)))
+      (should (process-get process 'redis-error))
+      (should-error (redis--read-response conn)
+                    :type 'redis-connection-error))))
 
 (ert-deftest redis-test-connect-authenticates-and-selects-database ()
   "Connection setup should issue AUTH before SELECT."
-  (let (calls conn creation-sentinel-present installed-sentinels)
-    (cl-letf (((symbol-function 'make-network-process)
-               (lambda (&rest args)
-                 (setq creation-sentinel-present (plist-member args :sentinel))
-                 (make-pipe-process :name "redis-test-connect"
-                                    :buffer (plist-get args :buffer)
-                                    :noquery t)))
-              ((symbol-function 'redis-command)
-               (lambda (redis-connection command &rest arguments)
-                 (push (process-sentinel
-                        (redis-conn-process redis-connection))
-                       installed-sentinels)
-                 (push (cons command arguments) calls)
-                 "OK")))
-      (unwind-protect
-          (setq conn (redis-connect '(:host "db" :port 6379
-                                      :user "app" :password "secret"
-                                      :database 2)))
-        (when conn (redis-disconnect conn))))
-    (should-not creation-sentinel-present)
-    (should (equal installed-sentinels
-                   '(redis--process-sentinel redis--process-sentinel)))
-    (should (equal (nreverse calls)
-                   '(("AUTH" "app" "secret") ("SELECT" 2))))))
+  (redis-test--with-mock-network net
+    (let (calls installed-sentinels)
+      (cl-letf (((symbol-function 'redis-command)
+                 (lambda (redis-connection command &rest arguments)
+                   (push (process-sentinel
+                          (redis-conn-process redis-connection))
+                         installed-sentinels)
+                   (push (cons command arguments) calls)
+                   "OK")))
+        (redis-connect '(:host "db" :port 6379
+                         :user "app" :password "secret"
+                         :database 2)))
+      (should-not (plist-member (plist-get net :args) :sentinel))
+      (should (equal installed-sentinels
+                     '(redis--process-sentinel redis--process-sentinel)))
+      (should (equal (nreverse calls)
+                     '(("AUTH" "app" "secret") ("SELECT" 2)))))))
+
+(ert-deftest redis-test-connect-names-buffer-and-process-without-collision ()
+  "Connection setup should create a unibyte buffer and distinct process name."
+  (redis-test--with-mock-network net
+    (redis-connect '(:host "db" :port 6379))
+    (let ((buf1 (plist-get net :buffer)))
+      (should (equal (buffer-name buf1) " *redis db:6379*"))
+      (should-not (buffer-local-value 'enable-multibyte-characters buf1))
+      (should (equal (plist-get (plist-get net :args) :name) "redis db:6379"))
+      (redis-connect '(:host "db" :port 6379))
+      (let ((buf2 (plist-get net :buffer)))
+        (should-not (eq buf2 buf1))
+        (should (string-prefix-p " *redis db:6379*" (buffer-name buf2)))
+        (should-not (equal (buffer-name buf2) (buffer-name buf1)))
+        (should (equal (plist-get (plist-get net :args) :name)
+                       "redis db:6379"))))))
 
 (ert-deftest redis-test-large-array-preserves-order-and-incomplete-state ()
   "Large replies should preserve every element and wait for a missing byte."
@@ -379,11 +396,7 @@ otherwise abandon a reply mid-flight on every keystroke."
          (bytes (concat "*10000\r\n"
                         (mapconcat (lambda (n) (format ":%d\r\n" n))
                                    values ""))))
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (insert (substring bytes 0 -1))
-      (should-not (redis--scan-available
-                   (redis--make-scan-state :pos (point-min)))))
+    (should-not (redis-test--scan (substring bytes 0 -1)))
     (should (equal (redis-test--read bytes) values))))
 
 (ert-deftest redis-test-live-basic-commands ()
