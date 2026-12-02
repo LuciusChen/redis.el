@@ -454,8 +454,6 @@ PARAMS is a plist supporting :host, :port, :user, :password, and :database."
                      :nowait t
                      :noquery t
                      :coding 'binary))
-              (set-process-query-on-exit-flag process nil)
-              (set-process-coding-system process 'binary 'binary)
               (redis--wait-for-connect process)
               ;; Keep connection establishment separate from protocol handling:
               ;; install the wire-safe sentinel before any Redis command is sent.
