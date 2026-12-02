@@ -91,13 +91,9 @@
   closed
   busy)
 
-(defun redis--buffer-name (host port)
-  "Return an internal process buffer name for HOST and PORT."
-  (generate-new-buffer-name (format " *redis %s:%s*" host port)))
-
 (defun redis--make-buffer (host port)
   "Return a unibyte process buffer for HOST and PORT."
-  (let ((buffer (generate-new-buffer (redis--buffer-name host port))))
+  (let ((buffer (generate-new-buffer (format " *redis %s:%s*" host port))))
     (with-current-buffer buffer
       (set-buffer-multibyte nil))
     buffer))
@@ -160,12 +156,8 @@
 (defconst redis--int64-max (1- (expt 2 63))
   "Maximum RESP signed integer value.")
 
-(defun redis--decode-line (bytes)
-  "Decode RESP line BYTES as UTF-8 text."
-  (decode-coding-string bytes 'utf-8 t))
-
 (defun redis-decode-string (bytes &optional coding)
-  "Decode Redis bulk BYTES using CODING, defaulting to UTF-8.
+  "Decode Redis BYTES using CODING, defaulting to UTF-8.
 If BYTES is nil, return nil."
   (when bytes
     (decode-coding-string bytes (or coding 'utf-8) t)))
@@ -192,8 +184,8 @@ builds the value.  Signal `redis-error' for the first error reply."
                (setq pos (+ end 2)))))
          (value ()
            (pcase (aref bytes pos)
-             (?+ (redis--decode-line (line)))
-             (?- (signal 'redis-error (list (redis--decode-line (line)))))
+             (?+ (redis-decode-string (line)))
+             (?- (signal 'redis-error (list (redis-decode-string (line)))))
              (?: (redis--parse-integer-token (line)))
              (?$ (let ((size (redis--parse-integer-token (line))))
                    (unless (= size -1)
@@ -342,18 +334,11 @@ Return the absolute end position when one complete response is available."
                              (format "%s" (or (process-get process 'redis-error)
                                                (process-status process))))))))))
 
-(defun redis--discard-response-bytes (process end)
-  "Delete consumed response bytes through END from PROCESS buffer."
-  (with-current-buffer (process-buffer process)
-    (delete-region (point-min) end)
-    (process-put process 'redis-response-start (point-min))))
-
 (defun redis--read-response (conn)
   "Read one Redis response for CONN."
   (let* ((process (redis-conn-process conn))
          (buffer (process-buffer process))
-         (start (or (process-get process 'redis-response-start)
-                    (with-current-buffer buffer (point-min))))
+         (start (with-current-buffer buffer (point-min)))
          (state (redis--make-scan-state :pos start))
          (deadline (+ (float-time) redis-response-timeout))
          end)
@@ -374,8 +359,8 @@ Return the absolute end position when one complete response is available."
                                   redis-response-timeout))))
           (accept-process-output process (min remaining 0.05) nil t))))
     (let ((bytes (with-current-buffer buffer
-                   (buffer-substring-no-properties start end))))
-      (redis--discard-response-bytes process end)
+                   (prog1 (buffer-substring-no-properties start end)
+                     (delete-region start end)))))
       (redis--decode-response bytes))))
 
 (defun redis-command (conn command &rest arguments)
@@ -447,7 +432,7 @@ PARAMS is a plist supporting :host, :port, :user, :password, and :database."
             (progn
               (setq process
                     (make-network-process
-                     :name (redis--buffer-name host port)
+                     :name (format "redis %s:%s" host port)
                      :buffer buffer
                      :host host
                      :service port
@@ -458,8 +443,6 @@ PARAMS is a plist supporting :host, :port, :user, :password, and :database."
               ;; Keep connection establishment separate from protocol handling:
               ;; install the wire-safe sentinel before any Redis command is sent.
               (set-process-sentinel process #'redis--process-sentinel)
-              (process-put process 'redis-response-start
-                           (with-current-buffer buffer (point-min)))
               (setq conn (make-redis-conn
                           :process process
                           :host host
