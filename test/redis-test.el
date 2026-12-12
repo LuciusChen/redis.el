@@ -405,6 +405,9 @@ otherwise abandon a reply mid-flight on every keystroke."
   (skip-unless (equal (getenv "REDIS_TEST_LIVE") "1"))
   (let* ((host (or (getenv "REDIS_TEST_HOST") "127.0.0.1"))
          (port (string-to-number (or (getenv "REDIS_TEST_PORT") "6379")))
+         (prefix (make-temp-name "redis-el:"))
+         (string-key (concat prefix ":string"))
+         (hash-key (concat prefix ":hash"))
          (conn (redis-connect (list :host host :port port))))
     (unwind-protect
         (progn
@@ -415,16 +418,18 @@ otherwise abandon a reply mid-flight on every keystroke."
                                   "local a={} for i=1,10000 do a[i]=i end return a"
                                   0)
                    (number-sequence 1 10000)))
-          (should (equal (redis-command conn "SET" "redis-el:string" "hello") "OK"))
+          (should (equal (redis-command conn "SET" string-key "hello") "OK"))
           (should (equal (redis-decode-string
-                          (redis-command conn "GET" "redis-el:string"))
+                          (redis-command conn "GET" string-key))
                          "hello"))
-          (should (= (redis-command conn "HSET" "redis-el:hash" "field" "value") 1))
+          (should (= (redis-command conn "HSET" hash-key "field" "value") 1))
           (should (equal (mapcar #'redis-decode-string
-                                 (redis-command conn "HGETALL" "redis-el:hash"))
+                                 (redis-command conn "HGETALL" hash-key))
                          '("field" "value")))
-          (should (consp (redis-command conn "SCAN" 0 "MATCH" "redis-el:*"))))
-      (redis-disconnect conn))))
+          (should (consp (redis-command conn "SCAN" 0 "MATCH" (concat prefix ":*")))))
+      (unwind-protect
+          (redis-command conn "DEL" string-key hash-key)
+        (redis-disconnect conn)))))
 
 (provide 'redis-test)
 ;;; redis-test.el ends here
