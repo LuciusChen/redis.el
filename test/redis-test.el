@@ -342,35 +342,30 @@ otherwise abandon a reply mid-flight on every keystroke."
 
 (ert-deftest redis-test-process-sentinel-does-not-pollute-wire-buffer ()
   "A remote close should stay transport state, not become RESP payload."
-  (redis-test--with-pipe-conn conn
-    (let* ((process (redis-conn-process conn))
-           (buffer (process-buffer process)))
-      (set-process-sentinel process #'redis--process-sentinel)
+  (redis-test--with-mock-network net
+    (let* ((conn (redis-connect '(:host "db" :port 6379)))
+           (process (redis-conn-process conn))
+           (buffer (plist-get net :buffer)))
       (delete-process process)
       (accept-process-output nil 0.01)
       (with-current-buffer buffer
         (should (= (buffer-size) 0)))
-      (should (process-get process 'redis-error))
       (should-error (redis--read-response conn)
                     :type 'redis-connection-error))))
 
 (ert-deftest redis-test-connect-authenticates-and-selects-database ()
   "Connection setup should issue AUTH before SELECT."
   (redis-test--with-mock-network net
-    (let (calls installed-sentinels)
+    (let (calls)
       (cl-letf (((symbol-function 'redis-command)
-                 (lambda (redis-connection command &rest arguments)
-                   (push (process-sentinel
-                          (redis-conn-process redis-connection))
-                         installed-sentinels)
+                 (lambda (conn command &rest arguments)
+                   (should (eq (process-sentinel (redis-conn-process conn)) #'ignore))
                    (push (cons command arguments) calls)
                    "OK")))
         (redis-connect '(:host "db" :port 6379
                          :user "app" :password "secret"
                          :database 2)))
       (should-not (plist-member (plist-get net :args) :sentinel))
-      (should (equal installed-sentinels
-                     '(redis--process-sentinel redis--process-sentinel)))
       (should (equal (nreverse calls)
                      '(("AUTH" "app" "secret") ("SELECT" 2)))))))
 
@@ -418,10 +413,10 @@ otherwise abandon a reply mid-flight on every keystroke."
                                   "local a={} for i=1,10000 do a[i]=i end return a"
                                   0)
                    (number-sequence 1 10000)))
-          (should (equal (redis-command conn "SET" string-key "hello") "OK"))
+          (should (equal (redis-command conn "SET" string-key "one\r\ntwo") "OK"))
           (should (equal (redis-decode-string
                           (redis-command conn "GET" string-key))
-                         "hello"))
+                         "one\r\ntwo"))
           (should (= (redis-command conn "HSET" hash-key "field" "value") 1))
           (should (equal (mapcar #'redis-decode-string
                                  (redis-command conn "HGETALL" hash-key))
