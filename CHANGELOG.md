@@ -6,6 +6,7 @@ Notable user-visible changes are recorded here.
 
 ### Fixed
 
+- `redis-decode-string` preserves CRLF in bulk strings when using the default UTF-8 decoder.
 - A `SELECT` that the server accepts makes its database the connection's, which `redis-conn-database` returns. The connection kept the database it was opened with, so a caller showing it went on showing that one.
 
 ## 0.1.1 - 2026-07-15

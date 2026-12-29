@@ -160,7 +160,7 @@
   "Decode Redis BYTES using CODING, defaulting to UTF-8.
 If BYTES is nil, return nil."
   (when bytes
-    (decode-coding-string bytes (or coding 'utf-8) t)))
+    (decode-coding-string bytes (or coding 'utf-8-unix) t)))
 
 (defun redis--parse-integer-token (payload)
   "Return signed 64-bit integer encoded by RESP PAYLOAD."
@@ -207,33 +207,24 @@ builds the value.  Signal `redis-error' for the first error reply."
   (elements 0)
   complete)
 
-(defun redis--scan-line (start &optional state)
-  "Return (PAYLOAD . NEXT) for a complete buffer line at START.
-When STATE is non-nil, resume searching after the previously scanned bytes."
+(defun redis--scan-line (start state)
+  "Read a complete line at START, resuming the search from STATE."
   (save-excursion
-    (goto-char (or (and state (redis--scan-state-line-search state))
-                   (1+ start)))
+    (goto-char (or (redis--scan-state-line-search state) (1+ start)))
     (if (search-forward "\r\n" nil t)
         (progn
-          (when state (setf (redis--scan-state-line-search state) nil))
+          (setf (redis--scan-state-line-search state) nil)
           (cons (buffer-substring-no-properties (1+ start) (- (point) 2))
                 (point)))
-      (when state
-        ;; Recheck one byte so a CR/LF split across chunks is recognized.
-        (setf (redis--scan-state-line-search state)
-              (max (1+ start) (1- (point-max)))))
+      ;; Recheck one byte so a CR/LF split across chunks is recognized.
+      (setf (redis--scan-state-line-search state)
+            (max (1+ start) (1- (point-max))))
       nil)))
 
-(defun redis--scan-number-line (start &optional state)
-  "Return (NUMBER . NEXT) for a complete numeric line at START.
-STATE, when non-nil, preserves incremental line scan progress."
+(defun redis--scan-number-line (start state)
+  "Read a numeric line at START using scan STATE."
   (when-let* ((line (redis--scan-line start state)))
     (cons (redis--parse-integer-token (car line)) (cdr line))))
-
-(defun redis--process-sentinel (process event)
-  "Record Redis PROCESS termination EVENT without changing its wire buffer."
-  (unless (redis--process-live-p process)
-    (process-put process 'redis-error (string-trim event))))
 
 (defun redis--scan-complete-value (state next)
   "Record one complete value ending at NEXT in scan STATE."
@@ -330,9 +321,7 @@ Return the absolute end position when one complete response is available."
     (unless (redis--process-live-p process)
       (signal 'redis-connection-error
               (list (format "Redis connection failed: %s"
-                            (string-trim
-                             (format "%s" (or (process-get process 'redis-error)
-                                               (process-status process))))))))))
+                            (process-status process)))))))
 
 (defun redis--read-response (conn)
   "Read one Redis response for CONN."
@@ -442,7 +431,7 @@ PARAMS is a plist supporting :host, :port, :user, :password, and :database."
               (redis--wait-for-connect process)
               ;; Keep connection establishment separate from protocol handling:
               ;; install the wire-safe sentinel before any Redis command is sent.
-              (set-process-sentinel process #'redis--process-sentinel)
+              (set-process-sentinel process #'ignore)
               (setq conn (make-redis-conn
                           :process process
                           :host host
